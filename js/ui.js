@@ -65,6 +65,10 @@
       title: 'Stock Ledger',
       subtitle: 'Immutable audit trail supporting backdated checks and linked reversals.',
     },
+    reports: {
+      title: 'Reports & Valuation',
+      subtitle: 'Period movement (Beginning / IN / OUT / Reversals / Ending), snapshot vs WAC vs current cost, and historical category totals.',
+    },
     settings: {
       title: 'Backup & Settings',
       subtitle: 'Display currency, safe JSON backup/restore, CSV exports, and localStorage health.',
@@ -182,9 +186,13 @@
                   <div class="progress-track">
                     <div class="progress-fill" style="width:${pct.toFixed(1)}%;background:${color};"></div>
                   </div>
-                  <div class="text-muted" style="font-size:11.5px;display:flex;justify-content:space-between;">
+                  <div class="text-muted" style="font-size:11.5px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                     <span>Qty sum: <strong class="mono">${NS.ledger.formatQty(c.stock)}</strong></span>
-                    <span>${c.archivedProducts > 0 ? `${c.archivedProducts} archived` : ''}</span>
+                    <span>${
+                      c.archivedProducts > 0
+                        ? `${c.archivedProducts} archived${c.archivedStockMilli !== 0 ? ` (${escapeHtml(formatCurrency(c.archivedInventoryValue, cur))})` : ''}`
+                        : ''
+                    }</span>
                   </div>
                 </div>`;
             })
@@ -265,7 +273,11 @@
             </div>
           </div>
           <div class="kpi-value">${escapeHtml(formatCurrency(metrics.totalInventoryValue, cur))}</div>
-          <div class="kpi-meta">Qty × current saved unit cost (${escapeHtml(cur)})</div>
+          <div class="kpi-meta">${
+            metrics.archivedWithStockCount > 0
+              ? `Active only · +${escapeHtml(formatCurrency(metrics.archivedInventoryValue, cur))} archived (${escapeHtml(formatCurrency(metrics.allProductsInventoryValue, cur))} all)`
+              : `Qty × current saved unit cost (${escapeHtml(cur)})`
+          }</div>
         </div>
 
         <div class="kpi-card">
@@ -281,13 +293,17 @@
 
         <div class="kpi-card">
           <div class="kpi-top">
-            <span class="kpi-label">Units On Hand (Sum)</span>
+            <span class="kpi-label">Units On Hand (Multi-Unit)</span>
             <div class="kpi-icon kpi-icon-purple">
               <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>
             </div>
           </div>
           <div class="kpi-value">${NS.ledger.formatQty(metrics.totalStock)}</div>
-          <div class="kpi-meta">${escapeHtml(metrics.currentMonth)}: +${NS.ledger.formatQty(metrics.monthIn)} / -${NS.ledger.formatQty(metrics.monthOut)}</div>
+          <div class="kpi-meta">${
+            metrics.unitTotalsActive.length > 1
+              ? `${metrics.unitTotalsActive.length} units · see Reports for per-unit totals`
+              : `${escapeHtml(metrics.currentMonth)}: +${NS.ledger.formatQty(metrics.monthIn)} / -${NS.ledger.formatQty(metrics.monthOut)}`
+          }</div>
         </div>
       </div>
 
@@ -589,8 +605,8 @@
                   </td>
                   <td class="num mono">${cat.activeProducts}</td>
                   <td class="num mono text-muted">${cat.archivedProducts}</td>
-                  <td class="num mono">${NS.ledger.formatQty(cat.stock)}</td>
-                  <td class="num mono">${escapeHtml(formatCurrency(cat.inventoryValue, cur))}</td>
+                  <td class="num mono">${NS.ledger.formatQty(cat.stock)}${cat.archivedStockMilli !== 0 ? `<div class="product-cell-sub">+${NS.ledger.formatQty(cat.archivedStock)} arch.</div>` : ''}</td>
+                  <td class="num mono">${escapeHtml(formatCurrency(cat.inventoryValue, cur))}${cat.archivedInventoryValue !== 0 ? `<div class="product-cell-sub">All: ${escapeHtml(formatCurrency(cat.totalInventoryValue, cur))}</div>` : ''}</td>
                   <td class="text-right">
                     <div class="table-actions">
                       <button type="button" class="icon-btn icon-btn-sm" title="Edit Category" data-action="edit-category" data-id="${escapeHtml(cat.id)}">
@@ -656,9 +672,24 @@
       )
       .join('');
 
+    // Build historical snapshot category options for ledger filter
+    const ledgerCatMap = new Map(state.categories.map((c) => [c.id, c.name]));
+    for (const tx of state.transactions) {
+      if (tx.categoryId && !ledgerCatMap.has(tx.categoryId)) {
+        ledgerCatMap.set(tx.categoryId, `${tx.categoryName || tx.categoryId} (Historical)`);
+      }
+    }
+    const ledgerCategoryOptions = Array.from(ledgerCatMap.entries())
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(
+        ([id, name]) =>
+          `<option value="${escapeHtml(id)}" ${filters.categoryId === id ? 'selected' : ''}>${escapeHtml(name)}</option>`
+      )
+      .join('');
+
     const rowsHtml =
       ordered.length === 0
-        ? `<tr><td colspan="${singleProductMode ? 10 : 9}">
+        ? `<tr><td colspan="${singleProductMode ? 9 : 8}">
             <div class="empty-state">
               <h3>No transactions found</h3>
               <p>Try adjusting filters or record a Stock In / Stock Out entry.</p>
@@ -728,6 +759,10 @@
               <option value="">All Products</option>
               ${productOptions}
             </select>
+            <select id="ledger-category-filter" class="select" style="max-width:200px;" title="Filter by historical snapshot category">
+              <option value="">All Categories (Snapshot)</option>
+              ${ledgerCategoryOptions}
+            </select>
             <select id="ledger-type-filter" class="select">
               <option value="">All Types</option>
               <option value="OPENING_STOCK" ${filters.type === 'OPENING_STOCK' ? 'selected' : ''}>OPENING_STOCK</option>
@@ -738,7 +773,7 @@
             <input type="date" id="ledger-date-from" class="input" title="From Date" value="${escapeHtml(filters.dateFrom || '')}" />
             <input type="date" id="ledger-date-to" class="input" title="To Date" value="${escapeHtml(filters.dateTo || '')}" />
             ${
-              filters.productId || filters.type || filters.dateFrom || filters.dateTo || filters.search
+              filters.productId || filters.categoryId || filters.type || filters.dateFrom || filters.dateTo || filters.search
                 ? `<button type="button" class="btn btn-sm btn-ghost" data-action="clear-ledger-filters">Clear</button>`
                 : ''
             }
@@ -773,6 +808,277 @@
             <tbody>${rowsHtml}</tbody>
           </table>
         </div>
+      </div>
+    `;
+  }
+
+  function renderReports(container, state, metrics, reportFilters, report) {
+    const cur = state.currency;
+    const t = report.totals;
+    const activeTab = reportFilters.tab === 'categories' ? 'categories' : 'products';
+
+    // Build category filter options (union of current categories + any historical snapshot IDs)
+    const catOptMap = new Map(state.categories.map((c) => [c.id, c.name]));
+    for (const tx of state.transactions) {
+      if (tx.categoryId && !catOptMap.has(tx.categoryId)) {
+        catOptMap.set(tx.categoryId, `${tx.categoryName || tx.categoryId} (Historical)`);
+      }
+    }
+    const catOptions = Array.from(catOptMap.entries())
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(
+        ([id, name]) =>
+          `<option value="${escapeHtml(id)}" ${reportFilters.categoryId === id ? 'selected' : ''}>${escapeHtml(name)}</option>`
+      )
+      .join('');
+
+    const rangeDesc =
+      report.dateFrom && report.dateTo
+        ? `${report.dateFrom} → ${report.dateTo}`
+        : report.dateFrom
+        ? `From ${report.dateFrom} → Latest`
+        : report.dateTo
+        ? `Start → ${report.dateTo}`
+        : 'All Time (Full Ledger History)';
+
+    const unitChipsHtml =
+      report.unitTotals.length === 0
+        ? `<span class="text-muted" style="font-size:12.5px;">No products match the current filter.</span>`
+        : report.unitTotals
+            .map(
+              (u) => `
+                <div class="unit-chip">
+                  <div class="unit-chip-head">
+                    <span>${escapeHtml(u.unit)}</span>
+                    <span class="mono">${NS.ledger.formatQty(u.endingQty)}</span>
+                  </div>
+                  <div class="unit-chip-sub">Beg ${NS.ledger.formatQty(u.beginningQty)} · +${NS.ledger.formatQty(u.inQty)} · -${NS.ledger.formatQty(u.outQty)} · Rev ${NS.ledger.formatSignedQty(u.reversalNetQty)}</div>
+                </div>`
+            )
+            .join('');
+
+    const productRowsHtml =
+      report.productRows.length === 0
+        ? `<tr><td colspan="12" class="text-center text-muted" style="padding:28px;">No products match your report filters.</td></tr>`
+        : report.productRows
+            .map((r) => {
+              const varSnapCls =
+                r.varianceSnapshotVsCurrent < 0
+                  ? 'text-danger'
+                  : r.varianceSnapshotVsCurrent > 0
+                  ? 'text-success'
+                  : 'text-muted';
+              return `
+                <tr class="${r.isArchived ? 'row-archived' : ''}">
+                  <td>
+                    <div class="product-cell-name">${escapeHtml(r.productName)} ${r.isArchived ? '<span class="badge badge-archived" style="margin-left:4px;">Archived</span>' : ''}</div>
+                    <div class="product-cell-sub"><span class="mono">${escapeHtml(r.sku)}</span> · ${escapeHtml(r.categoryName)}</div>
+                  </td>
+                  <td class="mono">${escapeHtml(r.unit)}</td>
+                  <td class="num mono">${NS.ledger.formatQty(r.beginningQty)}</td>
+                  <td class="num mono text-success">${NS.ledger.formatQty(r.inQty)}${r.openingQty > 0 && r.stockInQty > 0 ? `<div class="product-cell-sub">Open ${NS.ledger.formatQty(r.openingQty)}</div>` : ''}</td>
+                  <td class="num mono text-danger">${NS.ledger.formatQty(r.outQty)}</td>
+                  <td class="num mono ${r.reversalNetQty !== 0 ? 'text-amber' : 'text-muted'}">${NS.ledger.formatSignedQty(r.reversalNetQty)}</td>
+                  <td class="num mono" style="font-weight:700;">${NS.ledger.formatQty(r.endingQty)}</td>
+                  <td class="num mono" style="font-weight:700;">${escapeHtml(formatCurrency(r.endingSnapshotValue, cur))}</td>
+                  <td class="num mono">${escapeHtml(formatCurrency(r.endingWeightedAvgValue, cur))}<div class="product-cell-sub">Avg ${escapeHtml(formatCurrency(r.weightedAvgUnitCost, cur))}</div></td>
+                  <td class="num mono">${escapeHtml(formatCurrency(r.endingCurrentCostValue, cur))}<div class="product-cell-sub">@ ${escapeHtml(formatCurrency(r.currentUnitCost, cur))}</div></td>
+                  <td class="num mono ${varSnapCls}">${r.varianceSnapshotVsCurrent > 0 ? '+' : ''}${escapeHtml(formatCurrency(r.varianceSnapshotVsCurrent, cur))}</td>
+                  <td class="num mono text-muted">${r.periodTxCount}</td>
+                </tr>`;
+            })
+            .join('');
+
+    const categoryRowsHtml =
+      report.categoryRows.length === 0
+        ? `<tr><td colspan="8" class="text-center text-muted" style="padding:28px;">No historical category transactions match your filters.</td></tr>`
+        : report.categoryRows
+            .map((c) => {
+              const unitSummary = c.units
+                .map(
+                  (u) =>
+                    `<div class="mono" style="font-size:11.5px;white-space:nowrap;"><strong>${escapeHtml(u.unit)}:</strong> Beg ${NS.ledger.formatQty(u.beginningQty)} / +${NS.ledger.formatQty(u.inQty)} / -${NS.ledger.formatQty(u.outQty)} / Rev ${NS.ledger.formatSignedQty(u.reversalNetQty)} / End <strong>${NS.ledger.formatQty(u.endingQty)}</strong></div>`
+                )
+                .join('');
+              return `
+                <tr>
+                  <td>
+                    <div class="product-cell-name">${escapeHtml(c.displayName)}</div>
+                    <div class="product-cell-sub">
+                      <span class="mono">${escapeHtml(c.categoryId)}</span>
+                      ${c.currentCategoryName && c.isRenamed ? ` · Current: ${escapeHtml(c.currentCategoryName)}` : ''}
+                      ${!c.currentCategoryName ? ' · Missing/deleted category' : ''}
+                    </div>
+                    <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">
+                      ${c.isRenamed ? '<span class="badge badge-warn">Renamed</span>' : ''}
+                      ${c.hasReassignedProducts ? '<span class="badge badge-opening">Has Reassigned Items</span>' : ''}
+                    </div>
+                  </td>
+                  <td class="num mono">${c.txCountInPeriod}</td>
+                  <td>${unitSummary || '—'}</td>
+                  <td class="num mono">${escapeHtml(formatCurrency(c.beginningSnapshotValue, cur))}</td>
+                  <td class="num mono text-success">${escapeHtml(formatCurrency(c.inSnapshotValue, cur))}</td>
+                  <td class="num mono text-danger">${escapeHtml(formatCurrency(c.outSnapshotValue, cur))}</td>
+                  <td class="num mono ${c.reversalNetSnapshotValue !== 0 ? 'text-amber' : 'text-muted'}">${escapeHtml(formatCurrency(c.reversalNetSnapshotValue, cur))}</td>
+                  <td class="num mono" style="font-weight:700;">${escapeHtml(formatCurrency(c.endingSnapshotValue, cur))}</td>
+                </tr>`;
+            })
+            .join('');
+
+    const catEndingTotal = NS.ledger.roundMoney(
+      report.categoryRows.reduce((acc, c) => acc + c.endingSnapshotValue, 0)
+    );
+
+    container.innerHTML = `
+      <div class="card" style="margin-bottom:18px;">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <input type="date" id="report-date-from" class="input" title="Period Start Date" value="${escapeHtml(reportFilters.dateFrom || '')}" />
+            <span class="text-muted" style="font-size:12px;">to</span>
+            <input type="date" id="report-date-to" class="input" title="Period End Date" value="${escapeHtml(reportFilters.dateTo || '')}" />
+            <button type="button" class="btn btn-sm btn-secondary" data-action="report-preset-all">All Time</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-action="report-preset-month">This Month</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-action="report-preset-30d">Last 30d</button>
+            <select id="report-category-filter" class="select" style="max-width:200px;">
+              <option value="">All Categories</option>
+              ${catOptions}
+            </select>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="report-include-archived" ${reportFilters.includeArchived ? 'checked' : ''} />
+              Include Archived
+            </label>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="export-report-products-csv">Export Products CSV</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="export-report-categories-csv">Export Categories CSV</button>
+          </div>
+        </div>
+        <div class="card-body" style="padding:12px 20px;">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;align-items:center;font-size:12.5px;">
+            <span><strong>Period:</strong> <span class="mono">${escapeHtml(rangeDesc)}</span> · ${t.txCountInPeriod} transactions in period</span>
+            <span class="text-muted">Active: <strong class="mono">${escapeHtml(formatCurrency(t.activeEndingSnapshotValue, cur))}</strong> · Archived: <strong class="mono">${escapeHtml(formatCurrency(t.archivedEndingSnapshotValue, cur))}</strong> · Reconciled Ledger Total: <strong class="mono">${escapeHtml(formatCurrency(t.endingSnapshotValue, cur))}</strong></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Valuation Comparison KPIs -->
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Historical Snapshot Value</span>
+            <div class="kpi-icon kpi-icon-emerald">Σ</div>
+          </div>
+          <div class="kpi-value">${escapeHtml(formatCurrency(t.endingSnapshotValue, cur))}</div>
+          <div class="kpi-meta">Exact ledger sum: Σ (delta × tx.unitCost)</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Moving Weighted-Avg Value</span>
+            <div class="kpi-icon kpi-icon-blue">≈</div>
+          </div>
+          <div class="kpi-value">${escapeHtml(formatCurrency(t.endingWeightedAvgValue, cur))}</div>
+          <div class="kpi-meta">Chronological moving average through end date</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Current Saved Cost Value</span>
+            <div class="kpi-icon kpi-icon-purple">×</div>
+          </div>
+          <div class="kpi-value">${escapeHtml(formatCurrency(t.endingCurrentCostValue, cur))}</div>
+          <div class="kpi-meta">Ending qty × live product.unitCost (${escapeHtml(cur)})</div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Variance (Snapshot − Current)</span>
+            <div class="kpi-icon ${t.varianceSnapshotVsCurrent !== 0 ? 'kpi-icon-amber' : 'kpi-icon-emerald'}">Δ</div>
+          </div>
+          <div class="kpi-value ${t.varianceSnapshotVsCurrent < 0 ? 'text-danger' : t.varianceSnapshotVsCurrent > 0 ? 'text-success' : ''}">${t.varianceSnapshotVsCurrent > 0 ? '+' : ''}${escapeHtml(formatCurrency(t.varianceSnapshotVsCurrent, cur))}</div>
+          <div class="kpi-meta">WAC vs Current: ${t.varianceWacVsCurrent > 0 ? '+' : ''}${escapeHtml(formatCurrency(t.varianceWacVsCurrent, cur))}</div>
+        </div>
+      </div>
+
+      <!-- Per-Unit Reconciliation Strip -->
+      <div class="card" style="margin-bottom:18px;">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Per-Unit Movement Reconciliation</h2>
+            <p class="card-subtitle">Grouped separately by unit so incompatible units (PCS, KG, MTR, etc.) are never mixed</p>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="unit-chips-row">${unitChipsHtml}</div>
+        </div>
+      </div>
+
+      <!-- Report View Tabs -->
+      <div class="report-tabs" role="tablist">
+        <button type="button" class="report-tab ${activeTab === 'products' ? 'active' : ''}" data-action="report-tab-products" role="tab" aria-selected="${activeTab === 'products'}">Product Movement &amp; Valuation (${report.productRows.length})</button>
+        <button type="button" class="report-tab ${activeTab === 'categories' ? 'active' : ''}" data-action="report-tab-categories" role="tab" aria-selected="${activeTab === 'categories'}">Historical Snapshot Categories (${report.categoryRows.length})</button>
+      </div>
+
+      ${
+        activeTab === 'products'
+          ? `<div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Product Movement &amp; Cost Valuation Comparison</h2>
+                  <p class="card-subtitle">Ending Qty = Beginning + IN − OUT + Reversal Net · Filtered by current product category when category filter is set</p>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Product</th>
+                      <th>Unit</th>
+                      <th class="num">Beginning</th>
+                      <th class="num">IN</th>
+                      <th class="num">OUT</th>
+                      <th class="num">Rev Net</th>
+                      <th class="num">Ending</th>
+                      <th class="num">Snapshot Val</th>
+                      <th class="num">Weighted Avg</th>
+                      <th class="num">Current Cost Val</th>
+                      <th class="num">Var (Snap−Cur)</th>
+                      <th class="num">Tx</th>
+                    </tr>
+                  </thead>
+                  <tbody>${productRowsHtml}</tbody>
+                </table>
+              </div>
+            </div>`
+          : `<div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Historical Snapshot Category Report</h2>
+                  <p class="card-subtitle">Grouped strictly by immutable transaction <code>categoryId</code> snapshot — immune to later product recategorization · Total Ending Snapshot Value: <strong class="mono">${escapeHtml(formatCurrency(catEndingTotal, cur))}</strong></p>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Historical Category Snapshot</th>
+                      <th class="num">Tx</th>
+                      <th>Qty Movement (By Unit)</th>
+                      <th class="num">Beg Value</th>
+                      <th class="num">IN Value</th>
+                      <th class="num">OUT Value</th>
+                      <th class="num">Rev Net Val</th>
+                      <th class="num">Ending Val</th>
+                    </tr>
+                  </thead>
+                  <tbody>${categoryRowsHtml}</tbody>
+                </table>
+              </div>
+            </div>`
+      }
+
+      <div class="info-callout callout-info" style="margin-top:16px;">
+        <strong>Valuation note:</strong> <em>Historical Snapshot Value</em> sums <code>delta × tx.unitCost</code> directly from immutable ledger entries. <em>Moving Weighted-Average</em> tracks average batch cost chronologically (reversals of inflows remove the reversed batch's snapshot cost). <em>Current Saved Cost</em> multiplies Ending Qty by today's saved <code>product.unitCost</code>.
       </div>
     `;
   }
@@ -825,6 +1131,7 @@
               Text cells starting with <code>=</code>, <code>+</code>, <code>-</code>, <code>@</code>, tab, or CR are prefixed with <code>'</code> and RFC-4180 quoted. Numeric columns remain sum-friendly.
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:10px;">
+              <button type="button" class="btn btn-primary" data-view-jump="reports">Open Reports View</button>
               <button type="button" class="btn btn-secondary" data-action="export-summary-csv">Export Stock Summary CSV</button>
               <button type="button" class="btn btn-secondary" data-action="export-ledger-csv-all">Export Full Ledger CSV</button>
             </div>
@@ -950,12 +1257,19 @@
     setTimeout(() => toast.remove(), type === 'error' ? 6000 : 3800);
   }
 
-  function renderCorruptionBanner(errors) {
+  function renderCorruptionBanner(errors, options) {
     const banner = document.getElementById('corruption-banner');
     const details = document.getElementById('corruption-banner-details');
     if (!banner || !details) return;
-    const summary = Array.isArray(errors) && errors.length > 0 ? errors.slice(0, 2).join(' ') : 'Unknown error.';
-    details.innerHTML = `Your saved data could not be loaded safely (${escapeHtml(summary)}). <strong>No data was overwritten.</strong> Raw payload is quarantined under <code>${NS.storage.QUARANTINE_KEY}</code>.`;
+    const opts = options || {};
+    const list = Array.isArray(errors) && errors.length > 0 ? errors : ['Unknown error.'];
+    const shown = list.slice(0, 3);
+    const extra = list.length - shown.length;
+    const summary = shown.join(' ') + (extra > 0 ? ` (+${extra} more issue${extra === 1 ? '' : 's'}).` : '');
+    const quarantineMsg = opts.quarantinePreservedOlder
+      ? `<strong>Older backup preserved:</strong> <code>${NS.storage.QUARANTINE_KEY}</code> already held an earlier payload, so it was not overwritten. Use <strong>Download Corrupt Data</strong> to save the current payload.`
+      : `Raw payload is quarantined under <code>${NS.storage.QUARANTINE_KEY}</code>.`;
+    details.innerHTML = `Your saved data could not be loaded safely (${escapeHtml(summary)}). <strong>No data was overwritten.</strong> ${quarantineMsg}`;
     banner.classList.remove('hidden');
   }
 
@@ -974,6 +1288,7 @@
     renderProducts,
     renderCategories,
     renderLedger,
+    renderReports,
     renderSettings,
     openModal,
     closeModal,
