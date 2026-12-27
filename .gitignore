@@ -1,0 +1,9 @@
+# OS & editor files
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
+
+# Local backups / scratch files
+*.bak
+*.tmp
