@@ -14,8 +14,43 @@
   const SCHEMA_VERSION = 1;
 
   const ALLOWED_CURRENCIES = ['PKR', 'USD', 'EUR', 'GBP', 'AED', 'SAR'];
+  const ALLOWED_BACKUP_APPS = ['StockEase Manager', 'Stock Ease Manager'];
   const ALLOWED_TX_TYPES = ['OPENING_STOCK', 'STOCK_IN', 'STOCK_OUT', 'REVERSAL'];
   const LOCAL_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const QTY_SCALE = 1000;
+  const MONEY_SCALE = 100;
+
+  /**
+   * Checks whether a finite number has at most maxDecimals fractional digits.
+   */
+  function hasMaxDecimals(num, maxDecimals) {
+    if (typeof num !== 'number' || !Number.isFinite(num)) return false;
+    const str = String(num);
+    if (/[eE]/.test(str)) {
+      const [coeff, expStr] = str.split(/[eE]/);
+      const exp = Number(expStr);
+      const decPart = coeff.split('.')[1] || '';
+      return decPart.length - exp <= maxDecimals;
+    }
+    const dot = str.indexOf('.');
+    if (dot === -1) return true;
+    return str.length - dot - 1 <= maxDecimals;
+  }
+
+  function toMilliSafe(num) {
+    if (NS.ledger && typeof NS.ledger.toMilli === 'function') {
+      return NS.ledger.toMilli(num);
+    }
+    return Math.round(num * QTY_SCALE);
+  }
+
+  function toCentsSafe(num) {
+    return Math.round(num * MONEY_SCALE);
+  }
+
+  function isValidIsoTimestamp(value) {
+    return typeof value === 'string' && value.trim().length > 0 && !Number.isNaN(Date.parse(value));
+  }
 
   /**
    * Returns local YYYY-MM-DD without UTC timezone shift (TC-14).
@@ -86,6 +121,12 @@
     if (!Array.isArray(candidate.transactions)) {
       errors.push('Missing or invalid transactions array.');
     }
+    if (
+      candidate.nextSeq !== undefined &&
+      (typeof candidate.nextSeq !== 'number' || !Number.isSafeInteger(candidate.nextSeq) || candidate.nextSeq < 1)
+    ) {
+      errors.push(`Invalid nextSeq "${String(candidate.nextSeq)}" (expected a positive integer).`);
+    }
 
     if (errors.length > 0) {
       return { ok: false, errors };
@@ -121,6 +162,7 @@
 
     // Products
     const productIds = new Set();
+    const productById = new Map();
     const skus = new Set();
     for (let i = 0; i < candidate.products.length; i++) {
       const p = candidate.products[i];
@@ -134,6 +176,7 @@
         errors.push(`Duplicate product id "${p.id}".`);
       } else {
         productIds.add(p.id);
+        productById.set(p.id, p);
       }
 
       if (!p.sku || typeof p.sku !== 'string' || !p.sku.trim()) {
@@ -149,22 +192,32 @@
       if (!p.name || typeof p.name !== 'string' || !p.name.trim()) {
         errors.push(`Product #${i + 1} is missing a valid name.`);
       }
-      if (!p.categoryId || !categoryIds.has(p.categoryId)) {
+      if (!p.categoryId || typeof p.categoryId !== 'string' || !categoryIds.has(p.categoryId)) {
         errors.push(`Product "${p.sku || i + 1}" references missing categoryId "${p.categoryId}".`);
+      }
+      if (typeof p.unit !== 'string' || !p.unit.trim()) {
+        errors.push(`Product "${p.sku || i + 1}" is missing a valid unit.`);
       }
       if (typeof p.unitCost !== 'number' || !Number.isFinite(p.unitCost) || p.unitCost < 0) {
         errors.push(`Product "${p.sku || i + 1}" has invalid unitCost.`);
+      } else if (!hasMaxDecimals(p.unitCost, 2) || !Number.isSafeInteger(toCentsSafe(p.unitCost))) {
+        errors.push(`Product "${p.sku || i + 1}" unitCost must have at most 2 decimal places.`);
       }
       if (typeof p.isArchived !== 'boolean') {
         errors.push(`Product "${p.sku || i + 1}" has invalid isArchived flag.`);
       }
-      if (p.reorderLevel !== undefined && (typeof p.reorderLevel !== 'number' || !Number.isFinite(p.reorderLevel) || p.reorderLevel < 0)) {
-        errors.push(`Product "${p.sku || i + 1}" has invalid reorderLevel.`);
+      if (p.reorderLevel !== undefined) {
+        if (typeof p.reorderLevel !== 'number' || !Number.isFinite(p.reorderLevel) || p.reorderLevel < 0) {
+          errors.push(`Product "${p.sku || i + 1}" has invalid reorderLevel.`);
+        } else if (!hasMaxDecimals(p.reorderLevel, 3) || !Number.isSafeInteger(toMilliSafe(p.reorderLevel))) {
+          errors.push(`Product "${p.sku || i + 1}" reorderLevel must have at most 3 decimal places.`);
+        }
       }
     }
 
     // Transactions
     const txById = new Map();
+    const seenSeqs = new Set();
     const reversedOriginals = new Set();
     for (let i = 0; i < candidate.transactions.length; i++) {
       const tx = candidate.transactions[i];
@@ -172,6 +225,7 @@
         errors.push(`Transaction #${i + 1} is not an object.`);
         continue;
       }
+      const txLabel = tx.id || `#${i + 1}`;
       if (!tx.id || typeof tx.id !== 'string') {
         errors.push(`Transaction #${i + 1} is missing a valid id.`);
       } else if (txById.has(tx.id)) {
@@ -180,45 +234,153 @@
         txById.set(tx.id, tx);
       }
       if (!ALLOWED_TX_TYPES.includes(tx.type)) {
-        errors.push(`Transaction "${tx.id || i + 1}" has invalid type "${tx.type}".`);
+        errors.push(`Transaction "${txLabel}" has invalid type "${tx.type}".`);
       }
       if (!isValidLocalDate(tx.date)) {
-        errors.push(`Transaction "${tx.id || i + 1}" has invalid local date "${tx.date}".`);
+        errors.push(`Transaction "${txLabel}" has invalid local date "${tx.date}".`);
       }
-      if (!tx.productId || !productIds.has(tx.productId)) {
-        errors.push(`Transaction "${tx.id || i + 1}" references unknown productId "${tx.productId}".`);
+      if (!tx.productId || typeof tx.productId !== 'string' || !productIds.has(tx.productId)) {
+        errors.push(`Transaction "${txLabel}" references unknown productId "${tx.productId}".`);
       }
+
+      // Required historical snapshot fields (PRD Section 1)
+      if (typeof tx.productName !== 'string' || !tx.productName.trim()) {
+        errors.push(`Transaction "${txLabel}" is missing required snapshot field productName.`);
+      }
+      if (typeof tx.sku !== 'string' || !tx.sku.trim()) {
+        errors.push(`Transaction "${txLabel}" is missing required snapshot field sku.`);
+      }
+      if (typeof tx.categoryId !== 'string' || !tx.categoryId.trim()) {
+        errors.push(`Transaction "${txLabel}" is missing required snapshot field categoryId.`);
+      }
+      if (typeof tx.categoryName !== 'string' || !tx.categoryName.trim()) {
+        errors.push(`Transaction "${txLabel}" is missing required snapshot field categoryName.`);
+      }
+      if (typeof tx.unit !== 'string' || !tx.unit.trim()) {
+        errors.push(`Transaction "${txLabel}" is missing required snapshot field unit.`);
+      } else if (productById.has(tx.productId)) {
+        const prod = productById.get(tx.productId);
+        if (typeof prod.unit === 'string' && prod.unit.trim() && tx.unit.trim() !== prod.unit.trim()) {
+          errors.push(`Transaction "${txLabel}" unit "${tx.unit}" does not match product unit "${prod.unit}".`);
+        }
+      }
+
+      // Quantity precision and positivity
+      let qtyMilli = null;
       if (typeof tx.quantity !== 'number' || !Number.isFinite(tx.quantity) || tx.quantity <= 0) {
-        errors.push(`Transaction "${tx.id || i + 1}" has invalid positive quantity.`);
+        errors.push(`Transaction "${txLabel}" has invalid positive quantity.`);
+      } else if (!hasMaxDecimals(tx.quantity, 3) || !Number.isSafeInteger(toMilliSafe(tx.quantity))) {
+        errors.push(`Transaction "${txLabel}" quantity must have at most 3 decimal places.`);
+      } else {
+        qtyMilli = toMilliSafe(tx.quantity);
       }
+
+      // Signed delta precision, magnitude, and sign vs type
+      let deltaMilli = null;
       if (typeof tx.delta !== 'number' || !Number.isFinite(tx.delta) || tx.delta === 0) {
-        errors.push(`Transaction "${tx.id || i + 1}" has invalid signed delta.`);
+        errors.push(`Transaction "${txLabel}" has invalid signed delta.`);
+      } else if (!hasMaxDecimals(tx.delta, 3) || !Number.isSafeInteger(toMilliSafe(tx.delta))) {
+        errors.push(`Transaction "${txLabel}" delta must have at most 3 decimal places.`);
+      } else {
+        deltaMilli = toMilliSafe(tx.delta);
+        if ((tx.type === 'OPENING_STOCK' || tx.type === 'STOCK_IN') && deltaMilli <= 0) {
+          errors.push(`Transaction "${txLabel}" (${tx.type}) must have a positive delta.`);
+        } else if (tx.type === 'STOCK_OUT' && deltaMilli >= 0) {
+          errors.push(`Transaction "${txLabel}" (STOCK_OUT) must have a negative delta.`);
+        }
       }
+
+      if (qtyMilli !== null && deltaMilli !== null && Math.abs(deltaMilli) !== qtyMilli) {
+        errors.push(`Transaction "${txLabel}" |delta| (${tx.delta}) does not match quantity (${tx.quantity}).`);
+      }
+
+      // Unit cost precision
       if (typeof tx.unitCost !== 'number' || !Number.isFinite(tx.unitCost) || tx.unitCost < 0) {
-        errors.push(`Transaction "${tx.id || i + 1}" has invalid unitCost.`);
+        errors.push(`Transaction "${txLabel}" has invalid unitCost.`);
+      } else if (!hasMaxDecimals(tx.unitCost, 2) || !Number.isSafeInteger(toCentsSafe(tx.unitCost))) {
+        errors.push(`Transaction "${txLabel}" unitCost must have at most 2 decimal places.`);
       }
-      if (typeof tx.seq !== 'number' || !Number.isInteger(tx.seq) || tx.seq < 1) {
-        errors.push(`Transaction "${tx.id || i + 1}" has invalid seq.`);
+
+      // Unique positive integer sequence number
+      if (typeof tx.seq !== 'number' || !Number.isSafeInteger(tx.seq) || tx.seq < 1) {
+        errors.push(`Transaction "${txLabel}" has invalid seq.`);
+      } else if (seenSeqs.has(tx.seq)) {
+        errors.push(`Duplicate transaction seq ${tx.seq} on "${txLabel}".`);
+      } else {
+        seenSeqs.add(tx.seq);
+      }
+
+      // Optional text fields must be strings when present
+      for (const field of ['referenceNo', 'notes', 'reason']) {
+        if (tx[field] !== undefined && tx[field] !== null && typeof tx[field] !== 'string') {
+          errors.push(`Transaction "${txLabel}" field "${field}" must be a string.`);
+        }
+      }
+
+      // Non-reversal entries must not carry an originalTransactionId
+      if (tx.type !== 'REVERSAL' && tx.originalTransactionId !== undefined && tx.originalTransactionId !== null && tx.originalTransactionId !== '') {
+        errors.push(`Non-reversal transaction "${txLabel}" (${tx.type}) cannot reference originalTransactionId "${tx.originalTransactionId}".`);
       }
     }
 
-    // Reversal linkage checks
+    // Reversal linkage, date, delta, productId & snapshot integrity checks
     for (const tx of candidate.transactions) {
       if (!isPlainObject(tx) || tx.type !== 'REVERSAL') continue;
-      if (!tx.originalTransactionId || !txById.has(tx.originalTransactionId)) {
+      if (!tx.originalTransactionId || typeof tx.originalTransactionId !== 'string' || !txById.has(tx.originalTransactionId)) {
         errors.push(`Reversal "${tx.id}" references missing originalTransactionId "${tx.originalTransactionId}".`);
         continue;
       }
       const orig = txById.get(tx.originalTransactionId);
       if (orig.type === 'REVERSAL') {
         errors.push(`Reversal "${tx.id}" cannot reverse another REVERSAL ("${orig.id}").`);
+        continue;
       }
       if (reversedOriginals.has(orig.id)) {
         errors.push(`Transaction "${orig.id}" has duplicate reversals.`);
       }
       reversedOriginals.add(orig.id);
+
       if (typeof tx.reason !== 'string' || !tx.reason.trim()) {
         errors.push(`Reversal "${tx.id}" is missing a required cancellation reason.`);
+      }
+      if (tx.productId !== orig.productId) {
+        errors.push(`Reversal "${tx.id}" productId "${tx.productId}" does not match original "${orig.id}" productId "${orig.productId}".`);
+      }
+      if (isValidLocalDate(tx.date) && isValidLocalDate(orig.date) && tx.date !== orig.date) {
+        errors.push(`Reversal "${tx.id}" date "${tx.date}" must match original "${orig.id}" date "${orig.date}".`);
+      }
+      if (
+        typeof tx.delta === 'number' && Number.isFinite(tx.delta) && hasMaxDecimals(tx.delta, 3) &&
+        typeof orig.delta === 'number' && Number.isFinite(orig.delta) && hasMaxDecimals(orig.delta, 3) &&
+        toMilliSafe(tx.delta) !== -toMilliSafe(orig.delta)
+      ) {
+        errors.push(`Reversal "${tx.id}" delta (${tx.delta}) must be the exact opposite of original "${orig.id}" delta (${orig.delta}).`);
+      }
+      if (
+        typeof tx.quantity === 'number' && Number.isFinite(tx.quantity) && hasMaxDecimals(tx.quantity, 3) &&
+        typeof orig.quantity === 'number' && Number.isFinite(orig.quantity) && hasMaxDecimals(orig.quantity, 3) &&
+        toMilliSafe(tx.quantity) !== toMilliSafe(orig.quantity)
+      ) {
+        errors.push(`Reversal "${tx.id}" quantity (${tx.quantity}) must match original "${orig.id}" quantity (${orig.quantity}).`);
+      }
+      for (const snapField of ['productName', 'sku', 'categoryId', 'categoryName', 'unit']) {
+        if (typeof tx[snapField] === 'string' && typeof orig[snapField] === 'string' && tx[snapField] !== orig[snapField]) {
+          errors.push(`Reversal "${tx.id}" snapshot "${snapField}" ("${tx[snapField]}") does not match original "${orig.id}" ("${orig[snapField]}").`);
+        }
+      }
+      if (
+        typeof tx.unitCost === 'number' && Number.isFinite(tx.unitCost) && hasMaxDecimals(tx.unitCost, 2) &&
+        typeof orig.unitCost === 'number' && Number.isFinite(orig.unitCost) && hasMaxDecimals(orig.unitCost, 2) &&
+        toCentsSafe(tx.unitCost) !== toCentsSafe(orig.unitCost)
+      ) {
+        errors.push(`Reversal "${tx.id}" unitCost (${tx.unitCost}) does not match original "${orig.id}" (${orig.unitCost}).`);
+      }
+      if (
+        typeof tx.seq === 'number' && Number.isSafeInteger(tx.seq) &&
+        typeof orig.seq === 'number' && Number.isSafeInteger(orig.seq) &&
+        tx.seq <= orig.seq
+      ) {
+        errors.push(`Reversal "${tx.id}" seq (${tx.seq}) must be greater than original "${orig.id}" seq (${orig.seq}).`);
       }
     }
 
@@ -241,14 +403,18 @@
    * Computes nextSeq safely from transactions array.
    */
   function normalizeState(state) {
-    const maxSeq = state.transactions.reduce((acc, t) => Math.max(acc, t.seq || 0), 0);
+    const maxSeq = state.transactions.reduce((acc, t) => Math.max(acc, Number.isSafeInteger(t.seq) ? t.seq : 0), 0);
+    const candidateSeq =
+      typeof state.nextSeq === 'number' && Number.isSafeInteger(state.nextSeq) && state.nextSeq >= 1
+        ? state.nextSeq
+        : 1;
     return {
       ...state,
       schemaVersion: SCHEMA_VERSION,
       seedInitialized: Boolean(state.seedInitialized !== false),
-      lastBackupAt: state.lastBackupAt || null,
-      updatedAt: state.updatedAt || new Date().toISOString(),
-      nextSeq: Math.max(state.nextSeq || 1, maxSeq + 1),
+      lastBackupAt: isValidIsoTimestamp(state.lastBackupAt) ? state.lastBackupAt : null,
+      updatedAt: isValidIsoTimestamp(state.updatedAt) ? state.updatedAt : new Date().toISOString(),
+      nextSeq: Math.max(candidateSeq, maxSeq + 1),
       categories: state.categories.map((c) => ({ ...c })),
       products: state.products.map((p) => ({
         ...p,
@@ -268,6 +434,7 @@
   /**
    * Quarantine raw corrupted string non-destructively (does not clobber
    * an already-stored backup unless it is empty).
+   * Returns { stored, preservedOlder }.
    */
   function quarantineRawPayload(raw, reason) {
     try {
@@ -279,9 +446,20 @@
           raw,
         });
         root.localStorage.setItem(QUARANTINE_KEY, envelope);
+        return { stored: true, preservedOlder: false };
       }
+      // Check if the existing quarantined envelope already contains this exact raw payload.
+      let sameRaw = false;
+      try {
+        const parsed = JSON.parse(existing);
+        sameRaw = isPlainObject(parsed) && parsed.raw === raw;
+      } catch (_parseErr) {
+        sameRaw = existing === raw;
+      }
+      return { stored: sameRaw, preservedOlder: !sameRaw };
     } catch (_err) {
       // Ignore quota errors during quarantine; raw stays in memory for download.
+      return { stored: false, preservedOlder: false };
     }
   }
 
@@ -326,12 +504,13 @@
     }
 
     if (raw.trim() === '') {
-      quarantineRawPayload(raw, 'Storage key existed with empty content.');
+      const q = quarantineRawPayload(raw, 'Storage key existed with empty content.');
       return {
         status: 'corrupt',
         raw,
         errors: ['Stored data at stockease_state_v1 is empty.'],
-        quarantined: Boolean(getQuarantineRaw()),
+        quarantined: q.stored,
+        quarantinePreservedOlder: q.preservedOlder,
       };
     }
 
@@ -339,23 +518,25 @@
     try {
       parsed = JSON.parse(raw);
     } catch (err) {
-      quarantineRawPayload(raw, `JSON parse error: ${err.message}`);
+      const q = quarantineRawPayload(raw, `JSON parse error: ${err.message}`);
       return {
         status: 'corrupt',
         raw,
         errors: [`Invalid JSON in stockease_state_v1: ${err.message}`],
-        quarantined: Boolean(getQuarantineRaw()),
+        quarantined: q.stored,
+        quarantinePreservedOlder: q.preservedOlder,
       };
     }
 
     const validation = validateState(parsed);
     if (!validation.ok) {
-      quarantineRawPayload(raw, validation.errors.join(' | '));
+      const q = quarantineRawPayload(raw, validation.errors.join(' | '));
       return {
         status: 'corrupt',
         raw,
         errors: validation.errors,
-        quarantined: Boolean(getQuarantineRaw()),
+        quarantined: q.stored,
+        quarantinePreservedOlder: q.preservedOlder,
       };
     }
 
@@ -463,7 +644,27 @@
       return { ok: false, errors: [`Invalid JSON file: ${err.message}`] };
     }
 
-    const candidate = isPlainObject(parsed) && isPlainObject(parsed.state) ? parsed.state : parsed;
+    const isEnvelope = isPlainObject(parsed) && isPlainObject(parsed.state);
+    if (isEnvelope) {
+      const envErrors = [];
+      if (parsed.app !== undefined && !ALLOWED_BACKUP_APPS.includes(parsed.app)) {
+        envErrors.push(`Unsupported backup app identifier "${String(parsed.app)}".`);
+      }
+      if (parsed.backupVersion !== undefined && parsed.backupVersion !== SCHEMA_VERSION) {
+        envErrors.push(`Unsupported backupVersion "${String(parsed.backupVersion)}" (expected ${SCHEMA_VERSION}).`);
+      }
+      if (parsed.storageKey !== undefined && parsed.storageKey !== STORAGE_KEY) {
+        envErrors.push(`Unexpected backup storageKey "${String(parsed.storageKey)}" (expected "${STORAGE_KEY}").`);
+      }
+      if (parsed.exportedAt !== undefined && parsed.exportedAt !== null && !isValidIsoTimestamp(parsed.exportedAt)) {
+        envErrors.push(`Invalid backup exportedAt timestamp "${String(parsed.exportedAt)}".`);
+      }
+      if (envErrors.length > 0) {
+        return { ok: false, errors: envErrors };
+      }
+    }
+
+    const candidate = isEnvelope ? parsed.state : parsed;
     const validation = validateState(candidate);
     if (!validation.ok) {
       return { ok: false, errors: validation.errors };
@@ -472,7 +673,7 @@
     return {
       ok: true,
       state: normalizeState(candidate),
-      exportedAt: parsed.exportedAt || null,
+      exportedAt: isEnvelope && isValidIsoTimestamp(parsed.exportedAt) ? parsed.exportedAt : null,
     };
   }
 
@@ -499,6 +700,8 @@
     SCHEMA_VERSION,
     ALLOWED_CURRENCIES,
     ALLOWED_TX_TYPES,
+    hasMaxDecimals,
+    isValidIsoTimestamp,
     getLocalDateString,
     isValidLocalDate,
     generateId,
