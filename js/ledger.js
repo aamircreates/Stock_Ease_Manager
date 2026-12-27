@@ -206,9 +206,17 @@
 
       if (balanceMilli < 0) {
         const deficit = fromMilli(Math.abs(balanceMilli)).toFixed(3);
-        const isBackdatedEffect = candidateTx && tx.id !== candidateTx.id && tx.date > candidateTx.date;
-        const msg = isBackdatedEffect
+        const isLaterDateEffect = candidateTx && tx.id !== candidateTx.id && tx.date > candidateTx.date;
+        const isSameDayReversalConflict =
+          candidateTx &&
+          tx.date === candidateTx.date &&
+          ((tx.id !== candidateTx.id) ||
+            (candidateTx.type === 'REVERSAL' &&
+              list.some((other) => other.id !== candidateTx.id && other.id !== candidateTx.originalTransactionId && other.date === tx.date && toMilli(other.delta) < 0)));
+        const msg = isLaterDateEffect
           ? `Rejected: Running balance would drop to ${fromMilli(balanceMilli).toFixed(3)} on ${tx.date} (short by ${deficit}).`
+          : isSameDayReversalConflict
+          ? `Rejected: A same-day dependent entry on ${tx.date} would drop running balance to ${fromMilli(balanceMilli).toFixed(3)} (short by ${deficit}).`
           : `Rejected: Insufficient stock on ${tx.date}. Running balance would drop to ${fromMilli(balanceMilli).toFixed(3)} (short by ${deficit}).`;
         return {
           ok: false,
@@ -377,16 +385,57 @@
         totalProducts: 0,
         stockMilli: 0,
         inventoryValue: 0,
+        archivedStockMilli: 0,
+        archivedInventoryValue: 0,
+        totalStockMilli: 0,
+        totalInventoryValue: 0,
       });
+    }
+
+    const ensureCategoryEntry = (catId) => {
+      if (categoryMap.has(catId)) return categoryMap.get(catId);
+      const fallback = {
+        id: catId || 'uncategorized',
+        name: 'Uncategorized',
+        activeProducts: 0,
+        archivedProducts: 0,
+        totalProducts: 0,
+        stockMilli: 0,
+        inventoryValue: 0,
+        archivedStockMilli: 0,
+        archivedInventoryValue: 0,
+        totalStockMilli: 0,
+        totalInventoryValue: 0,
+      };
+      categoryMap.set(fallback.id, fallback);
+      return fallback;
+    };
+
+    // Historical ledger snapshot total across all transactions (Σ delta × tx.unitCost)
+    let ledgerSnapshotValueAll = 0;
+    const txSnapshotValByProduct = new Map();
+    for (const tx of state.transactions) {
+      const dm = toMilli(tx.delta);
+      const lineVal = roundMoney(fromMilli(dm) * tx.unitCost);
+      ledgerSnapshotValueAll = roundMoney(ledgerSnapshotValueAll + lineVal);
+      txSnapshotValByProduct.set(
+        tx.productId,
+        roundMoney((txSnapshotValByProduct.get(tx.productId) || 0) + lineVal)
+      );
     }
 
     let activeProductsCount = 0;
     let archivedProductsCount = 0;
+    let archivedWithStockCount = 0;
     let inStockCount = 0;
     let lowStockCount = 0;
     let outOfStockCount = 0;
     let totalStockMilli = 0;
     let totalInventoryValue = 0;
+    let archivedStockMilli = 0;
+    let archivedInventoryValue = 0;
+    const unitTotalsActiveMilli = new Map();
+    const unitTotalsAllMilli = new Map();
     const lowStockItems = [];
 
     for (const p of state.products) {
@@ -394,23 +443,31 @@
       const bal = fromMilli(balMilli);
       const val = roundMoney(bal * p.unitCost);
       const reorderMilli = toMilli(p.reorderLevel || 0);
+      const unitKey = p.unit || 'UNIT';
 
-      const catEntry = categoryMap.get(p.categoryId);
-      if (catEntry) {
-        catEntry.totalProducts += 1;
-        if (p.isArchived) {
-          catEntry.archivedProducts += 1;
-        } else {
-          catEntry.activeProducts += 1;
-          catEntry.stockMilli += balMilli;
-          catEntry.inventoryValue = roundMoney(catEntry.inventoryValue + val);
-        }
-      }
+      unitTotalsAllMilli.set(unitKey, (unitTotalsAllMilli.get(unitKey) || 0) + balMilli);
+
+      const catEntry = ensureCategoryEntry(p.categoryId);
+      catEntry.totalProducts += 1;
+      catEntry.totalStockMilli += balMilli;
+      catEntry.totalInventoryValue = roundMoney(catEntry.totalInventoryValue + val);
 
       if (p.isArchived) {
         archivedProductsCount += 1;
+        catEntry.archivedProducts += 1;
+        catEntry.archivedStockMilli += balMilli;
+        catEntry.archivedInventoryValue = roundMoney(catEntry.archivedInventoryValue + val);
+        archivedStockMilli += balMilli;
+        archivedInventoryValue = roundMoney(archivedInventoryValue + val);
+        if (balMilli > 0) archivedWithStockCount += 1;
         continue;
       }
+
+      catEntry.activeProducts += 1;
+      catEntry.stockMilli += balMilli;
+      catEntry.inventoryValue = roundMoney(catEntry.inventoryValue + val);
+
+      unitTotalsActiveMilli.set(unitKey, (unitTotalsActiveMilli.get(unitKey) || 0) + balMilli);
 
       activeProductsCount += 1;
       totalStockMilli += balMilli;
@@ -436,16 +493,28 @@
       .map((c) => ({
         ...c,
         stock: fromMilli(c.stockMilli),
+        archivedStock: fromMilli(c.archivedStockMilli),
+        totalStock: fromMilli(c.totalStockMilli),
       }))
       .sort((a, b) => b.inventoryValue - a.inventoryValue);
+
+    const allProductsStockMilli = totalStockMilli + archivedStockMilli;
+    const allProductsInventoryValue = roundMoney(totalInventoryValue + archivedInventoryValue);
+
+    const mapToUnitList = (m) =>
+      Array.from(m.entries())
+        .map(([unit, milli]) => ({ unit, qtyMilli: milli, qty: fromMilli(milli) }))
+        .sort((a, b) => a.unit.localeCompare(b.unit));
 
     return {
       balanceMilliByProduct,
       txCountByProduct,
       lastMovementByProduct,
+      txSnapshotValByProduct,
       reversalMap: buildReversalMap(state.transactions),
       activeProductsCount,
       archivedProductsCount,
+      archivedWithStockCount,
       inStockCount,
       lowStockCount,
       outOfStockCount,
@@ -453,12 +522,385 @@
       totalStock: fromMilli(totalStockMilli),
       totalStockMilli,
       totalInventoryValue,
+      archivedStock: fromMilli(archivedStockMilli),
+      archivedStockMilli,
+      archivedInventoryValue,
+      allProductsStock: fromMilli(allProductsStockMilli),
+      allProductsStockMilli,
+      allProductsInventoryValue,
+      ledgerSnapshotValueAll,
+      unitTotalsActive: mapToUnitList(unitTotalsActiveMilli),
+      unitTotalsAll: mapToUnitList(unitTotalsAllMilli),
       currentMonth: currentMonthPrefix,
       monthIn: fromMilli(monthInMilli),
       monthOut: fromMilli(monthOutMilli),
       monthTxCount,
       categoryTotals,
       lowStockItems,
+    };
+  }
+
+  /**
+   * Computes a comprehensive period movement & valuation report across all products
+   * and historical snapshot categories (P1-1, P1-2, P1-3).
+   * Valuation models included per product:
+   *  1) Historical ledger snapshot sum: Σ (delta × tx.unitCost)
+   *  2) Moving weighted-average cost (walked chronologically through dateTo)
+   *  3) Current saved product unitCost valuation
+   */
+  function computePeriodReport(state, options) {
+    const opts = options || {};
+    const dateFrom = typeof opts.dateFrom === 'string' && opts.dateFrom.trim() ? opts.dateFrom.trim() : '';
+    const dateTo = typeof opts.dateTo === 'string' && opts.dateTo.trim() ? opts.dateTo.trim() : '';
+    const categoryId = typeof opts.categoryId === 'string' && opts.categoryId.trim() ? opts.categoryId.trim() : '';
+    const includeArchived = opts.includeArchived !== false;
+
+    const currentCatById = new Map(state.categories.map((c) => [c.id, c]));
+    const productById = new Map(state.products.map((p) => [p.id, p]));
+
+    // Group transactions by productId for chronological moving-average calculation
+    const txByProduct = new Map();
+    for (const tx of state.transactions) {
+      if (!txByProduct.has(tx.productId)) txByProduct.set(tx.productId, []);
+      txByProduct.get(tx.productId).push(tx);
+    }
+
+    const productRows = [];
+
+    for (const p of state.products) {
+      if (!includeArchived && p.isArchived) continue;
+      if (categoryId && p.categoryId !== categoryId) continue;
+
+      const list = (txByProduct.get(p.id) || []).slice().sort(compareChronological);
+
+      let beginQtyMilli = 0;
+      let openingQtyMilli = 0;
+      let stockInQtyMilli = 0;
+      let stockOutQtyMilli = 0;
+      let revInQtyMilli = 0;
+      let revOutQtyMilli = 0;
+
+      let beginSnapVal = 0;
+      let openingSnapVal = 0;
+      let stockInSnapVal = 0;
+      let stockOutSnapVal = 0;
+      let revNetSnapVal = 0;
+
+      // Moving weighted-average pool walked chronologically through dateTo
+      let avgPoolQtyMilli = 0;
+      let avgPoolVal = 0;
+      let beginWacVal = 0;
+      let endWacVal = 0;
+      let periodTxCount = 0;
+
+      for (const tx of list) {
+        if (dateTo && tx.date > dateTo) break;
+
+        const dm = toMilli(tx.delta);
+        const qtyMilli = toMilli(tx.quantity);
+        const qty = fromMilli(qtyMilli);
+        const absSnapVal = qty * tx.unitCost;
+        const signedSnapVal = fromMilli(dm) * tx.unitCost;
+
+        const isBefore = Boolean(dateFrom && tx.date < dateFrom);
+
+        // Update moving weighted-average cost pool
+        if (tx.type === 'OPENING_STOCK' || tx.type === 'STOCK_IN') {
+          avgPoolQtyMilli += dm;
+          avgPoolVal += absSnapVal;
+        } else if (tx.type === 'STOCK_OUT') {
+          const avgCost = avgPoolQtyMilli > 0 ? avgPoolVal / fromMilli(avgPoolQtyMilli) : tx.unitCost;
+          avgPoolQtyMilli += dm; // dm < 0
+          avgPoolVal -= qty * avgCost;
+        } else if (tx.type === 'REVERSAL') {
+          avgPoolQtyMilli += dm;
+          if (dm < 0) {
+            // Reversal of inflow: remove its exact snapshot cost from pool
+            avgPoolVal -= absSnapVal;
+          } else {
+            // Reversal of outflow: add back using snapshot cost
+            avgPoolVal += absSnapVal;
+          }
+        }
+        if (avgPoolQtyMilli <= 0) {
+          avgPoolVal = 0;
+        } else if (avgPoolVal < 0) {
+          avgPoolVal = 0;
+        }
+
+        if (isBefore) {
+          beginQtyMilli += dm;
+          beginSnapVal += signedSnapVal;
+          beginWacVal = avgPoolQtyMilli > 0 ? avgPoolVal : 0;
+        } else {
+          periodTxCount += 1;
+          if (tx.type === 'OPENING_STOCK') {
+            openingQtyMilli += qtyMilli;
+            openingSnapVal += absSnapVal;
+          } else if (tx.type === 'STOCK_IN') {
+            stockInQtyMilli += qtyMilli;
+            stockInSnapVal += absSnapVal;
+          } else if (tx.type === 'STOCK_OUT') {
+            stockOutQtyMilli += qtyMilli;
+            stockOutSnapVal += absSnapVal;
+          } else if (tx.type === 'REVERSAL') {
+            if (dm > 0) revInQtyMilli += qtyMilli;
+            else revOutQtyMilli += qtyMilli;
+            revNetSnapVal += signedSnapVal;
+          }
+        }
+        endWacVal = avgPoolQtyMilli > 0 ? avgPoolVal : 0;
+      }
+
+      // If no transactions fell in the period, endWacVal already equals beginWacVal
+      const revNetQtyMilli = revInQtyMilli - revOutQtyMilli;
+      const inQtyMilli = openingQtyMilli + stockInQtyMilli;
+      const endQtyMilli = beginQtyMilli + inQtyMilli - stockOutQtyMilli + revNetQtyMilli;
+
+      const inSnapVal = openingSnapVal + stockInSnapVal;
+      const endSnapVal = beginSnapVal + inSnapVal - stockOutSnapVal + revNetSnapVal;
+      const endQty = fromMilli(endQtyMilli);
+      const endWacRounded = roundMoney(endWacVal);
+      const endWacUnitCost = endQtyMilli > 0 ? roundMoney(endWacVal / endQty) : 0;
+      const endCurrentVal = roundMoney(endQty * p.unitCost);
+
+      const catObj = currentCatById.get(p.categoryId);
+
+      productRows.push({
+        productId: p.id,
+        sku: p.sku,
+        productName: p.name,
+        categoryId: p.categoryId,
+        categoryName: catObj ? catObj.name : 'Uncategorized',
+        unit: p.unit,
+        isArchived: p.isArchived,
+        periodTxCount,
+        beginningQtyMilli: beginQtyMilli,
+        beginningQty: fromMilli(beginQtyMilli),
+        openingQtyMilli,
+        openingQty: fromMilli(openingQtyMilli),
+        stockInQtyMilli,
+        stockInQty: fromMilli(stockInQtyMilli),
+        inQtyMilli,
+        inQty: fromMilli(inQtyMilli),
+        outQtyMilli: stockOutQtyMilli,
+        outQty: fromMilli(stockOutQtyMilli),
+        reversalInQtyMilli: revInQtyMilli,
+        reversalInQty: fromMilli(revInQtyMilli),
+        reversalOutQtyMilli: revOutQtyMilli,
+        reversalOutQty: fromMilli(revOutQtyMilli),
+        reversalNetQtyMilli: revNetQtyMilli,
+        reversalNetQty: fromMilli(revNetQtyMilli),
+        endingQtyMilli: endQtyMilli,
+        endingQty: endQty,
+        beginningSnapshotValue: roundMoney(beginSnapVal),
+        inSnapshotValue: roundMoney(inSnapVal),
+        outSnapshotValue: roundMoney(stockOutSnapVal),
+        reversalNetSnapshotValue: roundMoney(revNetSnapVal),
+        endingSnapshotValue: roundMoney(endSnapVal),
+        beginningWeightedAvgValue: roundMoney(beginWacVal),
+        weightedAvgUnitCost: endWacUnitCost,
+        endingWeightedAvgValue: endWacRounded,
+        currentUnitCost: p.unitCost,
+        endingCurrentCostValue: endCurrentVal,
+        varianceSnapshotVsCurrent: roundMoney(roundMoney(endSnapVal) - endCurrentVal),
+        varianceWacVsCurrent: roundMoney(endWacRounded - endCurrentVal),
+      });
+    }
+
+    productRows.sort((a, b) => a.productName.localeCompare(b.productName));
+
+    // Historical Snapshot Category Reporting (grouped strictly by tx.categoryId snapshot!)
+    const histCatMap = new Map();
+    const ensureHistCat = (tx) => {
+      const key = tx.categoryId || 'uncategorized';
+      if (!histCatMap.has(key)) {
+        const curCat = currentCatById.get(key);
+        histCatMap.set(key, {
+          categoryId: key,
+          currentCategoryName: curCat ? curCat.name : null,
+          snapshotNamesSet: new Set(),
+          hasReassignedProducts: false,
+          productIdsSet: new Set(),
+          txCountInPeriod: 0,
+          beginningSnapshotValue: 0,
+          inSnapshotValue: 0,
+          outSnapshotValue: 0,
+          reversalNetSnapshotValue: 0,
+          endingSnapshotValue: 0,
+          unitMap: new Map(), // unit -> { beginMilli, inMilli, outMilli, revNetMilli, endMilli }
+        });
+      }
+      return histCatMap.get(key);
+    };
+
+    const ensureUnitBucket = (catBucket, unit) => {
+      const u = unit || 'UNIT';
+      if (!catBucket.unitMap.has(u)) {
+        catBucket.unitMap.set(u, { unit: u, beginMilli: 0, inMilli: 0, outMilli: 0, revNetMilli: 0, endMilli: 0 });
+      }
+      return catBucket.unitMap.get(u);
+    };
+
+    const allTxsChron = [...state.transactions].sort(compareChronological);
+    for (const tx of allTxsChron) {
+      if (dateTo && tx.date > dateTo) break;
+      const prod = productById.get(tx.productId);
+      if (!includeArchived && prod && prod.isArchived) continue;
+      if (categoryId && tx.categoryId !== categoryId) continue;
+
+      const catBucket = ensureHistCat(tx);
+      if (tx.categoryName) catBucket.snapshotNamesSet.add(tx.categoryName);
+      catBucket.productIdsSet.add(tx.productId);
+      if (prod && prod.categoryId !== tx.categoryId) {
+        catBucket.hasReassignedProducts = true;
+      }
+
+      const dm = toMilli(tx.delta);
+      const qtyMilli = toMilli(tx.quantity);
+      const absSnapVal = fromMilli(qtyMilli) * tx.unitCost;
+      const signedSnapVal = fromMilli(dm) * tx.unitCost;
+      const ub = ensureUnitBucket(catBucket, tx.unit);
+
+      const isBefore = Boolean(dateFrom && tx.date < dateFrom);
+      if (isBefore) {
+        catBucket.beginningSnapshotValue += signedSnapVal;
+        ub.beginMilli += dm;
+      } else {
+        catBucket.txCountInPeriod += 1;
+        if (tx.type === 'OPENING_STOCK' || tx.type === 'STOCK_IN') {
+          catBucket.inSnapshotValue += absSnapVal;
+          ub.inMilli += qtyMilli;
+        } else if (tx.type === 'STOCK_OUT') {
+          catBucket.outSnapshotValue += absSnapVal;
+          ub.outMilli += qtyMilli;
+        } else if (tx.type === 'REVERSAL') {
+          catBucket.reversalNetSnapshotValue += signedSnapVal;
+          ub.revNetMilli += dm;
+        }
+      }
+      catBucket.endingSnapshotValue += signedSnapVal;
+      ub.endMilli += dm;
+    }
+
+    const categoryRows = Array.from(histCatMap.values())
+      .map((cb) => {
+        const snapshotNames = Array.from(cb.snapshotNamesSet);
+        const isRenamed =
+          cb.currentCategoryName !== null &&
+          snapshotNames.some((n) => n !== cb.currentCategoryName);
+        const units = Array.from(cb.unitMap.values())
+          .map((u) => ({
+            unit: u.unit,
+            beginningQty: fromMilli(u.beginMilli),
+            inQty: fromMilli(u.inMilli),
+            outQty: fromMilli(u.outMilli),
+            reversalNetQty: fromMilli(u.revNetMilli),
+            endingQty: fromMilli(u.endMilli),
+          }))
+          .sort((a, b) => a.unit.localeCompare(b.unit));
+
+        return {
+          categoryId: cb.categoryId,
+          displayName: snapshotNames.length > 0 ? snapshotNames[snapshotNames.length - 1] : cb.currentCategoryName || 'Uncategorized',
+          snapshotNames,
+          currentCategoryName: cb.currentCategoryName,
+          isRenamed,
+          hasReassignedProducts: cb.hasReassignedProducts,
+          productCount: cb.productIdsSet.size,
+          txCountInPeriod: cb.txCountInPeriod,
+          beginningSnapshotValue: roundMoney(cb.beginningSnapshotValue),
+          inSnapshotValue: roundMoney(cb.inSnapshotValue),
+          outSnapshotValue: roundMoney(cb.outSnapshotValue),
+          reversalNetSnapshotValue: roundMoney(cb.reversalNetSnapshotValue),
+          endingSnapshotValue: roundMoney(cb.endingSnapshotValue),
+          units,
+        };
+      })
+      .sort((a, b) => b.endingSnapshotValue - a.endingSnapshotValue);
+
+    // Aggregate Grand Totals & Per-Unit Totals from productRows
+    const totals = {
+      productCount: productRows.length,
+      activeProductCount: 0,
+      archivedProductCount: 0,
+      txCountInPeriod: 0,
+      beginningSnapshotValue: 0,
+      inSnapshotValue: 0,
+      outSnapshotValue: 0,
+      reversalNetSnapshotValue: 0,
+      endingSnapshotValue: 0,
+      activeEndingSnapshotValue: 0,
+      archivedEndingSnapshotValue: 0,
+      beginningWeightedAvgValue: 0,
+      endingWeightedAvgValue: 0,
+      activeEndingWeightedAvgValue: 0,
+      archivedEndingWeightedAvgValue: 0,
+      endingCurrentCostValue: 0,
+      activeEndingCurrentCostValue: 0,
+      archivedEndingCurrentCostValue: 0,
+      varianceSnapshotVsCurrent: 0,
+      varianceWacVsCurrent: 0,
+    };
+
+    const unitAgg = new Map();
+    for (const r of productRows) {
+      totals.txCountInPeriod += r.periodTxCount;
+      totals.beginningSnapshotValue = roundMoney(totals.beginningSnapshotValue + r.beginningSnapshotValue);
+      totals.inSnapshotValue = roundMoney(totals.inSnapshotValue + r.inSnapshotValue);
+      totals.outSnapshotValue = roundMoney(totals.outSnapshotValue + r.outSnapshotValue);
+      totals.reversalNetSnapshotValue = roundMoney(totals.reversalNetSnapshotValue + r.reversalNetSnapshotValue);
+      totals.endingSnapshotValue = roundMoney(totals.endingSnapshotValue + r.endingSnapshotValue);
+      totals.beginningWeightedAvgValue = roundMoney(totals.beginningWeightedAvgValue + r.beginningWeightedAvgValue);
+      totals.endingWeightedAvgValue = roundMoney(totals.endingWeightedAvgValue + r.endingWeightedAvgValue);
+      totals.endingCurrentCostValue = roundMoney(totals.endingCurrentCostValue + r.endingCurrentCostValue);
+
+      if (r.isArchived) {
+        totals.archivedProductCount += 1;
+        totals.archivedEndingSnapshotValue = roundMoney(totals.archivedEndingSnapshotValue + r.endingSnapshotValue);
+        totals.archivedEndingWeightedAvgValue = roundMoney(totals.archivedEndingWeightedAvgValue + r.endingWeightedAvgValue);
+        totals.archivedEndingCurrentCostValue = roundMoney(totals.archivedEndingCurrentCostValue + r.endingCurrentCostValue);
+      } else {
+        totals.activeProductCount += 1;
+        totals.activeEndingSnapshotValue = roundMoney(totals.activeEndingSnapshotValue + r.endingSnapshotValue);
+        totals.activeEndingWeightedAvgValue = roundMoney(totals.activeEndingWeightedAvgValue + r.endingWeightedAvgValue);
+        totals.activeEndingCurrentCostValue = roundMoney(totals.activeEndingCurrentCostValue + r.endingCurrentCostValue);
+      }
+
+      if (!unitAgg.has(r.unit)) {
+        unitAgg.set(r.unit, { unit: r.unit, beginMilli: 0, inMilli: 0, outMilli: 0, revNetMilli: 0, endMilli: 0 });
+      }
+      const ua = unitAgg.get(r.unit);
+      ua.beginMilli += r.beginningQtyMilli;
+      ua.inMilli += r.inQtyMilli;
+      ua.outMilli += r.outQtyMilli;
+      ua.revNetMilli += r.reversalNetQtyMilli;
+      ua.endMilli += r.endingQtyMilli;
+    }
+
+    totals.varianceSnapshotVsCurrent = roundMoney(totals.endingSnapshotValue - totals.endingCurrentCostValue);
+    totals.varianceWacVsCurrent = roundMoney(totals.endingWeightedAvgValue - totals.endingCurrentCostValue);
+
+    const unitTotals = Array.from(unitAgg.values())
+      .map((u) => ({
+        unit: u.unit,
+        beginningQty: fromMilli(u.beginMilli),
+        inQty: fromMilli(u.inMilli),
+        outQty: fromMilli(u.outMilli),
+        reversalNetQty: fromMilli(u.revNetMilli),
+        endingQty: fromMilli(u.endMilli),
+      }))
+      .sort((a, b) => a.unit.localeCompare(b.unit));
+
+    return {
+      dateFrom,
+      dateTo,
+      categoryId,
+      includeArchived,
+      productRows,
+      categoryRows,
+      totals,
+      unitTotals,
     };
   }
 
@@ -510,6 +952,7 @@
     buildTransaction,
     createReversal,
     computeMetrics,
+    computePeriodReport,
     getRunningBalanceMapForProduct,
     getProductStatus,
   };
