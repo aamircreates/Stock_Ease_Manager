@@ -14,6 +14,7 @@
   let isCorruptMode = false;
   let corruptRawPayload = '';
   let corruptErrors = [];
+  let corruptQuarantineHasOlder = false;
 
   const productFilters = {
     search: '',
@@ -24,9 +25,18 @@
   const ledgerFilters = {
     search: '',
     productId: '',
+    categoryId: '',
     type: '',
     dateFrom: '',
     dateTo: '',
+  };
+
+  const reportFilters = {
+    dateFrom: '',
+    dateTo: '',
+    categoryId: '',
+    includeArchived: true,
+    tab: 'products',
   };
 
   /**
@@ -163,6 +173,7 @@
     return state.transactions
       .filter((tx) => {
         if (ledgerFilters.productId && tx.productId !== ledgerFilters.productId) return false;
+        if (ledgerFilters.categoryId && tx.categoryId !== ledgerFilters.categoryId) return false;
         if (ledgerFilters.type && tx.type !== ledgerFilters.type) return false;
         if (ledgerFilters.dateFrom && tx.date < ledgerFilters.dateFrom) return false;
         if (ledgerFilters.dateTo && tx.date > ledgerFilters.dateTo) return false;
@@ -219,6 +230,10 @@
         getFilteredLedgerTransactions
       );
       bindLedgerFilters();
+    } else if (currentView === 'reports') {
+      const report = NS.ledger.computePeriodReport(state, reportFilters);
+      NS.ui.renderReports(document.getElementById('view-reports'), state, metrics, reportFilters, report);
+      bindReportsFilters();
     } else if (currentView === 'settings') {
       NS.ui.renderSettings(document.getElementById('view-settings'), state, metrics);
       const setCur = document.getElementById('settings-currency-select');
@@ -306,6 +321,7 @@
   function bindLedgerFilters() {
     const searchEl = document.getElementById('ledger-search');
     const prodEl = document.getElementById('ledger-product-filter');
+    const catEl = document.getElementById('ledger-category-filter');
     const typeEl = document.getElementById('ledger-type-filter');
     const fromEl = document.getElementById('ledger-date-from');
     const toEl = document.getElementById('ledger-date-to');
@@ -323,9 +339,22 @@
       };
     }
     if (prodEl) prodEl.onchange = (e) => { ledgerFilters.productId = e.target.value; renderApp(); };
+    if (catEl) catEl.onchange = (e) => { ledgerFilters.categoryId = e.target.value; renderApp(); };
     if (typeEl) typeEl.onchange = (e) => { ledgerFilters.type = e.target.value; renderApp(); };
     if (fromEl) fromEl.onchange = (e) => { ledgerFilters.dateFrom = e.target.value; renderApp(); };
     if (toEl) toEl.onchange = (e) => { ledgerFilters.dateTo = e.target.value; renderApp(); };
+  }
+
+  function bindReportsFilters() {
+    const fromEl = document.getElementById('report-date-from');
+    const toEl = document.getElementById('report-date-to');
+    const catEl = document.getElementById('report-category-filter');
+    const archEl = document.getElementById('report-include-archived');
+
+    if (fromEl) fromEl.onchange = (e) => { reportFilters.dateFrom = e.target.value; renderApp(); };
+    if (toEl) toEl.onchange = (e) => { reportFilters.dateTo = e.target.value; renderApp(); };
+    if (catEl) catEl.onchange = (e) => { reportFilters.categoryId = e.target.value; renderApp(); };
+    if (archEl) archEl.onchange = (e) => { reportFilters.includeArchived = Boolean(e.target.checked); renderApp(); };
   }
 
   /* ======================================================================
@@ -858,12 +887,21 @@
       return NS.ui.showToast('This transaction has already been reversed.', 'warning');
     }
 
+    const revProd = state.products.find((p) => p.id === tx.productId);
+    const archivedNotice =
+      revProd && revProd.isArchived
+        ? `<div class="info-callout callout-danger" style="margin-bottom:10px;">
+            <strong>Archived product:</strong> This entry belongs to an archived product. Reversing a <code>STOCK_OUT</code> will restore stock on that archived item (tracked separately from active KPIs).
+          </div>`
+        : '';
+
     NS.ui.openModal({
       title: 'Reverse Ledger Transaction',
       subtitle: 'Creates a linked REVERSAL entry on the original date; original record stays immutable.',
       size: 'sm',
       bodyHtml: `
         <div id="modal-form-error" class="form-error hidden"></div>
+        ${archivedNotice}
         <div class="info-callout callout-amber">
           <strong>${NS.ui.escapeHtml(tx.type)}</strong> on <span class="mono">${NS.ui.escapeHtml(tx.date)}</span><br/>
           ${NS.ui.escapeHtml(tx.productName)} (<span class="mono">${NS.ui.escapeHtml(tx.sku)}</span>)<br/>
@@ -927,11 +965,18 @@
     NS.ui.showToast('JSON backup downloaded successfully.');
   }
 
-  function downloadCorruptPayload() {
-    const raw = NS.storage.getQuarantineRaw() || corruptRawPayload || '';
+  function downloadCorruptPayload(preferStoredQuarantine) {
+    const raw =
+      !preferStoredQuarantine && isCorruptMode && corruptRawPayload
+        ? corruptRawPayload
+        : NS.storage.getQuarantineRaw() || corruptRawPayload || '';
     const stamp = NS.storage.getLocalDateString();
     NS.storage.downloadTextFile(`stockease-corrupt-backup-${stamp}.json`, raw, 'application/json;charset=utf-8;');
-    NS.ui.showToast('Downloaded quarantined corrupt payload.');
+    NS.ui.showToast(
+      !preferStoredQuarantine && isCorruptMode && corruptRawPayload
+        ? 'Downloaded current corrupted storage payload.'
+        : 'Downloaded quarantined corrupt payload.'
+    );
   }
 
   function triggerRestoreFilePicker() {
@@ -948,20 +993,33 @@
     reader.onload = () => {
       const parsed = NS.storage.parseAndValidateBackup(String(reader.result || ''));
       if (!parsed.ok) {
+        const shownErrors = parsed.errors.slice(0, 10);
+        const remainingCount = parsed.errors.length - shownErrors.length;
         NS.ui.openModal({
           title: 'Backup Validation Failed',
           size: 'sm',
           bodyHtml: `
             <div class="info-callout callout-danger">
-              This JSON file cannot be restored safely. Existing data was not modified.
+              Found <strong>${parsed.errors.length}</strong> validation issue${parsed.errors.length === 1 ? '' : 's'}. Existing data was not modified.
             </div>
             <ul style="padding-left:18px;font-size:12.5px;color:var(--text-secondary);">
-              ${parsed.errors.slice(0, 6).map((err) => `<li>${NS.ui.escapeHtml(err)}</li>`).join('')}
-            </ul>`,
+              ${shownErrors.map((err) => `<li>${NS.ui.escapeHtml(err)}</li>`).join('')}
+            </ul>
+            ${
+              remainingCount > 0
+                ? `<p class="text-muted" style="font-size:12px;margin-top:8px;">…and ${remainingCount} more validation error${remainingCount === 1 ? '' : 's'} not shown.</p>`
+                : ''
+            }`,
           footerHtml: `<button type="button" class="btn btn-primary" data-modal-cancel>Close</button>`,
         });
         return;
       }
+
+      const exportedDate = parsed.exportedAt ? new Date(parsed.exportedAt) : null;
+      const exportedLabel =
+        exportedDate && !Number.isNaN(exportedDate.getTime())
+          ? exportedDate.toLocaleString()
+          : null;
 
       NS.ui.openModal({
         title: 'Confirm Backup Restore',
@@ -975,7 +1033,7 @@
           <div class="info-kv"><span class="text-muted">Products</span><span class="mono">${parsed.state.products.length}</span></div>
           <div class="info-kv"><span class="text-muted">Transactions</span><span class="mono">${parsed.state.transactions.length}</span></div>
           <div class="info-kv"><span class="text-muted">Currency</span><span class="mono">${NS.ui.escapeHtml(parsed.state.currency)}</span></div>
-          ${parsed.exportedAt ? `<div class="info-kv"><span class="text-muted">Exported At</span><span class="mono">${NS.ui.escapeHtml(new Date(parsed.exportedAt).toLocaleString())}</span></div>` : ''}
+          ${exportedLabel ? `<div class="info-kv"><span class="text-muted">Exported At</span><span class="mono">${NS.ui.escapeHtml(exportedLabel)}</span></div>` : ''}
         `,
         footerHtml: `
           ${!isCorruptMode ? '<button type="button" class="btn btn-secondary btn-sm" id="btn-pre-restore-backup">Backup First</button>' : ''}
@@ -996,6 +1054,7 @@
         isCorruptMode = false;
         corruptRawPayload = '';
         corruptErrors = [];
+        corruptQuarantineHasOlder = false;
         NS.ui.hideCorruptionBanner();
         NS.ui.closeModal();
         renderApp();
@@ -1028,7 +1087,7 @@
         <p style="font-size:13px;">
           ${
             isCorruptChoice
-              ? 'Choose how to initialize StockEase cleanly:'
+              ? 'Choose how to initialize Stock Ease Manager cleanly:'
               : isDemo
               ? 'This will replace existing records with the default fictional sample dataset.'
               : 'This will remove all categories, products, and transactions (leaving a clean empty app).'
@@ -1053,6 +1112,7 @@
       isCorruptMode = false;
       corruptRawPayload = '';
       corruptErrors = [];
+      corruptQuarantineHasOlder = false;
       NS.ui.hideCorruptionBanner();
       NS.ui.closeModal();
       renderApp();
@@ -1061,7 +1121,7 @@
 
     if (isCorruptChoice) {
       document.getElementById('btn-init-empty').onclick = () =>
-        applyFresh(NS.storage.createEmptyState('PKR'), 'Initialized blank StockEase database.');
+        applyFresh(NS.storage.createEmptyState('PKR'), 'Initialized blank Stock Ease Manager database.');
       document.getElementById('btn-init-demo').onclick = () =>
         applyFresh(createSeedState(), 'Initialized with fictional demo dataset.');
     } else {
@@ -1115,7 +1175,7 @@
     };
 
     // Corruption banner actions
-    document.getElementById('btn-download-corrupt').onclick = downloadCorruptPayload;
+    document.getElementById('btn-download-corrupt').onclick = () => downloadCorruptPayload(false);
     document.getElementById('btn-restore-from-banner').onclick = triggerRestoreFilePicker;
     document.getElementById('btn-reset-from-banner').onclick = () => openSafeResetModal('corrupt-choice');
 
@@ -1125,9 +1185,9 @@
       document.getElementById('sync-banner').classList.add('hidden');
     };
 
-    // Multi-tab localStorage listener
+    // Multi-tab localStorage listener (including localStorage.clear() where e.key === null)
     root.addEventListener('storage', (e) => {
-      if (e.key === NS.storage.STORAGE_KEY) {
+      if (e.key === NS.storage.STORAGE_KEY || e.key === null) {
         document.getElementById('sync-banner').classList.remove('hidden');
       }
     });
@@ -1176,6 +1236,7 @@
           break;
         case 'filter-ledger-product':
           ledgerFilters.productId = id;
+          ledgerFilters.categoryId = '';
           ledgerFilters.type = '';
           ledgerFilters.search = '';
           ledgerFilters.dateFrom = '';
@@ -1185,11 +1246,50 @@
         case 'clear-ledger-filters':
           ledgerFilters.search = '';
           ledgerFilters.productId = '';
+          ledgerFilters.categoryId = '';
           ledgerFilters.type = '';
           ledgerFilters.dateFrom = '';
           ledgerFilters.dateTo = '';
           renderApp();
           break;
+        case 'report-preset-all':
+          reportFilters.dateFrom = '';
+          reportFilters.dateTo = '';
+          renderApp();
+          break;
+        case 'report-preset-month': {
+          const now = new Date();
+          const firstDay = NS.storage.getLocalDateString(new Date(now.getFullYear(), now.getMonth(), 1));
+          reportFilters.dateFrom = firstDay;
+          reportFilters.dateTo = NS.storage.getLocalDateString(now);
+          renderApp();
+          break;
+        }
+        case 'report-preset-30d':
+          reportFilters.dateFrom = offsetLocalDate(-29);
+          reportFilters.dateTo = NS.storage.getLocalDateString();
+          renderApp();
+          break;
+        case 'report-tab-products':
+          reportFilters.tab = 'products';
+          renderApp();
+          break;
+        case 'report-tab-categories':
+          reportFilters.tab = 'categories';
+          renderApp();
+          break;
+        case 'export-report-products-csv': {
+          const report = NS.ledger.computePeriodReport(state, reportFilters);
+          const count = NS.csv.exportPeriodReportCsv(state, report);
+          NS.ui.showToast(`Exported Period Report CSV (${count} products).`);
+          break;
+        }
+        case 'export-report-categories-csv': {
+          const report = NS.ledger.computePeriodReport(state, reportFilters);
+          const count = NS.csv.exportCategoryReportCsv(state, report);
+          NS.ui.showToast(`Exported Historical Category Report CSV (${count} categories).`);
+          break;
+        }
         case 'reverse-tx':
           openReversalModal(id);
           break;
@@ -1218,7 +1318,7 @@
           break;
         }
         case 'download-quarantine':
-          downloadCorruptPayload();
+          downloadCorruptPayload(true);
           break;
         case 'clear-quarantine':
           NS.storage.clearQuarantine();
@@ -1270,8 +1370,11 @@
     isCorruptMode = true;
     corruptRawPayload = loaded.raw;
     corruptErrors = loaded.errors;
+    corruptQuarantineHasOlder = Boolean(loaded.quarantinePreservedOlder);
     state = NS.storage.createEmptyState('PKR');
-    NS.ui.renderCorruptionBanner(corruptErrors);
+    NS.ui.renderCorruptionBanner(corruptErrors, {
+      quarantinePreservedOlder: corruptQuarantineHasOlder,
+    });
     renderApp();
   }
 
